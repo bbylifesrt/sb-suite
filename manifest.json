@@ -1,0 +1,12 @@
+{
+  "id": "dev.bbylifesrt.sb-suite",
+  "name": "SB Utility Suite",
+  "version": "1.0.0",
+  "description": "All-in-one dot-command utility plugin with mimic, auto-react self/everyone, purge, text styles, spam, and .sbhelp.",
+  "authors": [
+    {
+      "name": "bbylifesrt"
+    }
+  ],
+  "main": "index.js"
+}
