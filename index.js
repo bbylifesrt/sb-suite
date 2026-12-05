@@ -204,7 +204,6 @@
     return false;
   };
 
-  // --- Ephemeral Local Notice Helper ---
   const sendBotNotice = (channelId, text) => {
     if (!channelId || !text) return;
     setTimeout(() => {
@@ -323,7 +322,6 @@
     }
   };
 
-  // --- Text Styles & Autocorrect ---
   const SMALL_MAP = {
     a: "ᵃ", b: "ᵇ", c: "ᶜ", d: "ᵈ", e: "ᵉ", f: "ᶠ", g: "ᵍ", h: "ʰ", i: "ⁱ",
     j: "ʲ", k: "ᵏ", l: "ˡ", m: "ᵐ", n: "ⁿ", o: "ᵒ", p: "ᵖ", q: "ᵠ", r: "ʳ",
@@ -438,7 +436,6 @@
     }
   };
 
-  // --- Emoji Parsing & Spell React ---
   const LETTER_EMOJIS = {
     a: ["🇦", "🅰️"], b: ["🇧", "🅱️"], c: ["🇨", "©️"], d: ["🇩"], e: ["🇪", "3️⃣"],
     f: ["🇫"], g: ["🇬"], h: ["🇭"], i: ["🇮", "ℹ️", "1️⃣"], j: ["🇯"],
@@ -547,7 +544,6 @@
     } catch (e) {}
   };
 
-  // --- Mention / User ID Extraction ---
   const extractAllTargetIds = (msg, content) => {
     const found = new Set();
     try {
@@ -572,7 +568,6 @@
     return Array.from(found);
   };
 
-  // --- Purge, Spam, Bomb, FakeType, VC & Nick Actions ---
   const collectOwnMessageIds = (channelId, myId, excludeMessageId) => {
     const ownIds = [];
     try {
@@ -1411,4 +1406,28 @@
       styledMessageIds.clear();
       reactedSelfIds.clear();
       reactedOtherIds.clear();
-      spellReactedIds
+      spellReactedIds.clear();
+      cleanupListeners();
+    } catch (e) {}
+  };
+
+  const pluginExports = {
+    start,
+    stop,
+    onLoad: start,
+    onUnload: stop
+  };
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = pluginExports;
+  }
+
+  if (typeof globalThis !== "undefined") {
+    globalThis.start = start;
+    globalThis.stop = stop;
+    globalThis.onLoad = start;
+    globalThis.onUnload = stop;
+  }
+
+  return pluginExports;
+})();
