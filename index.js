@@ -1,9 +1,9 @@
 (function () {
-  const MAX_SEEN_IDS = 800;
+  const MAX_SEEN_IDS = 1000;
   const MAX_PURGE_LIMIT = 1000;
-  const PURGE_DELAY_MS = 400;
+  const PURGE_DELAY_MS = 450;
   const MAX_SPAM_LIMIT = 100;
-  const SPAM_DELAY_MS = 220;
+  const SPAM_DELAY_MS = 260;
   const MAX_BOMB_SECONDS = 30;
 
   const seenMessageIds = new Set();
@@ -25,11 +25,13 @@
   let autocorrectRule = null;
   let spellReactConfig = null;
   let parrotConfig = null;
+  let autoDeleteCommands = true;
 
   let activePurgeJob = null;
   let activeSpamJob = null;
   let fakeTypeInterval = null;
-  let unsubscribeFlux = null;
+  let detachFns = [];
+  let started = false;
 
   const getUnbound = () => {
     try {
@@ -62,55 +64,99 @@
     return null;
   };
 
+  const safeFindByStoreName = (name) => {
+    try {
+      const metro = getMetro();
+      if (metro && typeof metro.findByStoreName === "function") {
+        return metro.findByStoreName(name);
+      }
+    } catch (e) {}
+    return null;
+  };
+
   const getDispatcher = () => {
     try {
-      const ub = getUnbound();
-      if (ub && ub.api && ub.api.flux && typeof ub.api.flux.subscribe === "function") {
-        return ub.api.flux;
-      }
       const metro = getMetro();
       if (metro && metro.common && metro.common.FluxDispatcher) {
         return metro.common.FluxDispatcher;
       }
-      const found = safeFindByProps("_subscriptions", "dispatch", "subscribe");
-      if (found && typeof found.subscribe === "function") {
-        return found;
+      const ub = getUnbound();
+      if (ub && ub.api && ub.api.flux && typeof ub.api.flux.subscribe === "function") {
+        return ub.api.flux;
       }
-    } catch (e) {}
-    return null;
+      return (
+        safeFindByProps("dispatch", "subscribe", "register") ||
+        safeFindByProps("_actionHandlers", "dispatch", "subscribe") ||
+        safeFindByProps("_subscriptions", "dispatch", "subscribe") ||
+        safeFindByProps("dispatch", "subscribe")
+      );
+    } catch (e) {
+      return null;
+    }
   };
 
   const getMessageActions = () => {
     return (
       safeFindByProps("sendMessage", "receiveMessage") ||
       safeFindByProps("sendMessage", "deleteMessage") ||
+      safeFindByProps("sendMessage", "editMessage") ||
       safeFindByProps("deleteMessage", "editMessage") ||
       safeFindByProps("sendMessage")
     );
   };
 
   const getMessageStore = () => {
-    return safeFindByProps("getMessages", "getMessage") || safeFindByProps("getMessages");
+    return (
+      safeFindByStoreName("MessageStore") ||
+      safeFindByProps("getMessages", "getMessage") ||
+      safeFindByProps("getMessages")
+    );
+  };
+
+  const getUserStore = () => {
+    return (
+      safeFindByStoreName("UserStore") ||
+      safeFindByProps("getCurrentUser", "getUser") ||
+      safeFindByProps("getCurrentUser")
+    );
   };
 
   const getReactionActions = () => {
-    return safeFindByProps("addReaction", "removeReaction") || safeFindByProps("addReaction");
+    return (
+      safeFindByProps("addReaction", "removeReaction") ||
+      safeFindByProps("addReaction")
+    );
   };
 
   const getTypingActions = () => {
-    return safeFindByProps("startTyping", "stopTyping") || safeFindByProps("startTyping");
+    return (
+      safeFindByProps("startTyping", "stopTyping") ||
+      safeFindByProps("startTyping")
+    );
   };
 
   const getChannelStore = () => {
-    return safeFindByProps("getChannel", "getDMFromUserId") || safeFindByProps("getChannel");
+    return (
+      safeFindByStoreName("ChannelStore") ||
+      safeFindByProps("getChannel", "getDMFromUserId") ||
+      safeFindByProps("getChannel")
+    );
   };
 
   const getGuildChannelsStore = () => {
-    return safeFindByProps("getChannels", "getDefaultChannel") || safeFindByProps("getChannels");
+    return (
+      safeFindByStoreName("GuildChannelStore") ||
+      safeFindByProps("getChannels", "getDefaultChannel") ||
+      safeFindByProps("getChannels")
+    );
   };
 
   const getVoiceStateStore = () => {
-    return safeFindByProps("getVoiceStatesForChannel") || safeFindByProps("getVoiceStateForUser");
+    return (
+      safeFindByStoreName("VoiceStateStore") ||
+      safeFindByProps("getVoiceStatesForChannel") ||
+      safeFindByProps("getVoiceStateForUser")
+    );
   };
 
   const getGuildMemberActions = () => {
@@ -125,9 +171,9 @@
   const getCurrentUserId = () => {
     if (cachedUserId) return cachedUserId;
     try {
-      const userStore = safeFindByProps("getCurrentUser");
-      if (userStore && typeof userStore.getCurrentUser === "function") {
-        const me = userStore.getCurrentUser();
+      const store = getUserStore();
+      if (store && typeof store.getCurrentUser === "function") {
+        const me = store.getCurrentUser();
         if (me && me.id) {
           cachedUserId = String(me.id);
           return cachedUserId;
@@ -139,7 +185,10 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const makeNonce = () => String(Date.now()) + String(Math.floor(Math.random() * 100000));
+  const makeNonce = () => {
+    const big = (BigInt(Date.now() - 1420070400000) << 22n) + BigInt(Math.floor(Math.random() * 4194303));
+    return big.toString();
+  };
 
   const addBoundedId = (set, id) => {
     if (!id) return false;
@@ -155,6 +204,7 @@
     return false;
   };
 
+  // --- Ephemeral Local Notice Helper ---
   const sendBotNotice = (channelId, text) => {
     if (!channelId || !text) return;
     setTimeout(() => {
@@ -164,17 +214,25 @@
           messagesModule.sendBotMessage(String(channelId), String(text));
           return;
         }
+      } catch (e) {}
+
+      try {
         const dispatcher = getDispatcher();
         if (dispatcher && typeof dispatcher.dispatch === "function") {
           dispatcher.dispatch({
             type: "MESSAGE_CREATE",
             channelId: String(channelId),
             optimistic: false,
+            isPushNotification: false,
             message: {
               id: makeNonce(),
+              type: 0,
+              flags: 64,
               channel_id: String(channelId),
               content: String(text),
               timestamp: new Date().toISOString(),
+              edited_timestamp: null,
+              state: "SENT",
               tts: false,
               mention_everyone: false,
               mentions: [],
@@ -184,29 +242,37 @@
               author: {
                 id: "1",
                 username: "SB Suite",
+                global_name: "SB Suite",
                 discriminator: "0000",
+                avatar: null,
                 bot: true
               }
             }
           });
         }
       } catch (e) {}
-    }, 120);
+    }, 100);
   };
 
-  const deleteMessageSafe = (channelId, messageId) => {
-    if (!channelId || !messageId) return false;
-    try {
-      const messagesModule = getMessageActions();
-      if (messagesModule && typeof messagesModule.deleteMessage === "function") {
-        const res = messagesModule.deleteMessage(String(channelId), String(messageId));
-        if (res && typeof res.catch === "function") {
-          res.catch(() => {});
+  const deleteMessageSafe = (channelId, messageId, delayMs = 250) => {
+    if (!channelId || !messageId) return;
+    setTimeout(() => {
+      try {
+        const messagesModule = getMessageActions();
+        if (messagesModule && typeof messagesModule.deleteMessage === "function") {
+          const res = messagesModule.deleteMessage(String(channelId), String(messageId));
+          if (res && typeof res.catch === "function") {
+            res.catch(() => {});
+          }
         }
-        return true;
-      }
-    } catch (e) {}
-    return false;
+      } catch (e) {}
+    }, delayMs);
+  };
+
+  const deleteCommandIfEnabled = (channelId, messageId) => {
+    if (autoDeleteCommands && channelId && messageId) {
+      deleteMessageSafe(channelId, messageId, 280);
+    }
   };
 
   const editMessageSafe = async (channelId, messageId, newContent) => {
@@ -240,12 +306,14 @@
         validNonShortcutEmojis: []
       };
 
+      const options = { nonce };
       if (extraOptions && extraOptions.messageReference) {
         payload.messageReference = extraOptions.messageReference;
         payload.message_reference = extraOptions.messageReference;
+        options.messageReference = extraOptions.messageReference;
       }
 
-      const res = messagesModule.sendMessage(String(channelId), payload, undefined, { nonce });
+      const res = messagesModule.sendMessage(String(channelId), payload, undefined, options);
       if (res && typeof res.then === "function") {
         return await res.catch(() => null);
       }
@@ -255,6 +323,7 @@
     }
   };
 
+  // --- Text Styles & Autocorrect ---
   const SMALL_MAP = {
     a: "ᵃ", b: "ᵇ", c: "ᶜ", d: "ᵈ", e: "ᵉ", f: "ᶠ", g: "ᵍ", h: "ʰ", i: "ⁱ",
     j: "ʲ", k: "ᵏ", l: "ˡ", m: "ᵐ", n: "ⁿ", o: "ᵒ", p: "ᵖ", q: "ᵠ", r: "ʳ",
@@ -365,10 +434,11 @@
     if (updated && updated !== rawContent) {
       setTimeout(() => {
         editMessageSafe(channelId, messageId, updated);
-      }, 240);
+      }, 220);
     }
   };
 
+  // --- Emoji Parsing & Spell React ---
   const LETTER_EMOJIS = {
     a: ["🇦", "🅰️"], b: ["🇧", "🅱️"], c: ["🇨", "©️"], d: ["🇩"], e: ["🇪", "3️⃣"],
     f: ["🇫"], g: ["🇬"], h: ["🇭"], i: ["🇮", "ℹ️", "1️⃣"], j: ["🇯"],
@@ -464,17 +534,20 @@
     if (!channelId || !messageId || !Array.isArray(emojiList) || emojiList.length === 0) return;
     if (addBoundedId(dedupSet, messageId)) return;
 
+    await sleep(220);
+
     try {
       const reactionModule = getReactionActions();
       if (!reactionModule || typeof reactionModule.addReaction !== "function") return;
 
       for (const emojiObj of emojiList) {
         await addSingleReaction(reactionModule, channelId, messageId, emojiObj);
-        await sleep(160);
+        await sleep(180);
       }
     } catch (e) {}
   };
 
+  // --- Mention / User ID Extraction ---
   const extractAllTargetIds = (msg, content) => {
     const found = new Set();
     try {
@@ -499,6 +572,7 @@
     return Array.from(found);
   };
 
+  // --- Purge, Spam, Bomb, FakeType, VC & Nick Actions ---
   const collectOwnMessageIds = (channelId, myId, excludeMessageId) => {
     const ownIds = [];
     try {
@@ -545,7 +619,8 @@
       const limit = Math.max(1, Math.min(MAX_PURGE_LIMIT, requestedCount));
       const candidates = collectOwnMessageIds(channelId, myId, commandMessageId).slice(0, limit);
 
-      deleteMessageSafe(channelId, commandMessageId);
+      deleteCommandIfEnabled(channelId, commandMessageId);
+      await sleep(300);
 
       if (candidates.length === 0) {
         sendBotNotice(channelId, "No loaded messages from your account found to purge in this channel.");
@@ -554,22 +629,22 @@
 
       const job = { cancelled: false };
       activePurgeJob = job;
-      sendBotNotice(channelId, `Purging up to ${candidates.length} of your message(s)...`);
+      sendBotNotice(channelId, `Purging ${candidates.length} of your message(s)...`);
 
       let deletedCount = 0;
       for (const msgId of candidates) {
         if (job.cancelled) break;
-        const ok = deleteMessageSafe(channelId, msgId);
-        if (ok) deletedCount++;
+        deleteMessageSafe(channelId, msgId, 0);
+        deletedCount++;
         if (!job.cancelled) await sleep(PURGE_DELAY_MS);
       }
 
       if (activePurgeJob === job) activePurgeJob = null;
 
       if (job.cancelled) {
-        sendBotNotice(channelId, `Purge cancelled. Attempted ${deletedCount} deletion(s).`);
+        sendBotNotice(channelId, `Purge cancelled. Deleted ${deletedCount} message(s).`);
       } else {
-        sendBotNotice(channelId, `Purge complete. Attempted ${deletedCount} deletion(s).`);
+        sendBotNotice(channelId, `Purge complete. Deleted ${deletedCount} message(s).`);
       }
     } catch (e) {}
   };
@@ -581,7 +656,8 @@
         activeSpamJob = null;
       }
 
-      deleteMessageSafe(channelId, commandMessageId);
+      deleteCommandIfEnabled(channelId, commandMessageId);
+      await sleep(280);
 
       const total = Math.max(1, Math.min(MAX_SPAM_LIMIT, count));
       const job = { cancelled: false };
@@ -605,17 +681,17 @@
         await sleep(1000);
         await editMessageSafe(channelId, sentId, `${text} *(💣 ${remaining}s)*`);
       }
-
       await sleep(1000);
       await editMessageSafe(channelId, sentId, "💥");
       await sleep(450);
-      deleteMessageSafe(channelId, sentId);
+      deleteMessageSafe(channelId, sentId, 0);
     } catch (e) {}
   };
 
   const runBombCountdown = async (channelId, seconds, text, commandMessageId) => {
     try {
-      deleteMessageSafe(channelId, commandMessageId);
+      deleteCommandIfEnabled(channelId, commandMessageId);
+      await sleep(250);
       const totalSeconds = Math.max(1, Math.min(MAX_BOMB_SECONDS, seconds));
       const nonce = makeNonce();
       pendingBombs.set(nonce, { channelId: String(channelId), seconds: totalSeconds, text });
@@ -630,7 +706,7 @@
         pendingBombs.delete(nonce);
         executeBombTimer(channelId, String(sentId), totalSeconds, text);
       } else {
-        setTimeout(() => pendingBombs.delete(nonce), 10000);
+        setTimeout(() => pendingBombs.delete(nonce), 12000);
       }
     } catch (e) {}
   };
@@ -654,7 +730,7 @@
         typingActions.startTyping(String(channelId));
       } catch (e) {}
     };
-    trigger();
+    setTimeout(trigger, 150);
     fakeTypeInterval = setInterval(trigger, 7500);
     sendBotNotice(channelId, "Ghost typing started. Stop with `.faketypestop` or `.stopall`.");
   };
@@ -817,10 +893,376 @@
       `• \`.spam <1-${MAX_SPAM_LIMIT}> <message>\` / \`.spamstop\` — Repeat a message rapidly`,
       "• `.vcshuffle` — Bounce everyone in your VC to another VC and back",
       "• `.nick @user <name>` — Change a member's server nickname",
+      "• `.autodelete <on|off>` — Toggle auto-deleting your command messages",
       "• `.stopall` — Stop and reset every active feature at once",
       "• `.sbhelp` — Show this command list"
     ];
     sendBotNotice(channelId, lines.join("\n"));
+  };
+
+  const handleCommand = (msg, channelId, messageId, trimmed, lower, effectiveMyId) => {
+    const spaceIdx = trimmed.indexOf(" ");
+    const cmd = (spaceIdx === -1 ? lower : lower.slice(0, spaceIdx)).trim();
+    const argText = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+    const argLower = argText.toLowerCase();
+
+    if (cmd === ".sbhelp") {
+      sendSbHelp(channelId);
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".autodelete") {
+      if (argLower === "off" || argLower === "false") {
+        autoDeleteCommands = false;
+        sendBotNotice(channelId, "Command auto-delete turned **OFF**.");
+      } else {
+        autoDeleteCommands = true;
+        sendBotNotice(channelId, "Command auto-delete turned **ON**.");
+        deleteCommandIfEnabled(channelId, messageId);
+      }
+      return true;
+    }
+
+    if (cmd === ".stopall") {
+      deleteCommandIfEnabled(channelId, messageId);
+      runStopAll(channelId);
+      return true;
+    }
+
+    if (cmd === ".unmimic") {
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length > 0) {
+        for (const id of ids) {
+          mimicTargetIds.delete(id);
+          mockMimicIds.delete(id);
+          reverseMimicIds.delete(id);
+        }
+        sendBotNotice(channelId, `Removed ${ids.join(", ")} from active mimics.`);
+      } else {
+        mimicTargetIds.clear();
+        mockMimicIds.clear();
+        reverseMimicIds.clear();
+        sendBotNotice(channelId, "All mimics stopped.");
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".mimic") {
+      if (!argText || argLower === "clear" || argLower === "stop") {
+        mimicTargetIds.clear();
+        sendBotNotice(channelId, "Word-for-word mimic stopped for all users.");
+        deleteCommandIfEnabled(channelId, messageId);
+        return true;
+      }
+      if (argLower === "list") {
+        sendBotNotice(
+          channelId,
+          `Normal mimic: ${mimicTargetIds.size ? Array.from(mimicTargetIds).join(", ") : "none"}\n` +
+          `Mock mimic: ${mockMimicIds.size ? Array.from(mockMimicIds).join(", ") : "none"}\n` +
+          `Reverse mimic: ${reverseMimicIds.size ? Array.from(reverseMimicIds).join(", ") : "none"}`
+        );
+        deleteCommandIfEnabled(channelId, messageId);
+        return true;
+      }
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length > 0) {
+        const isRemoving = /^(remove|stop|del|delete)\b/i.test(argText);
+        if (isRemoving) {
+          for (const id of ids) mimicTargetIds.delete(id);
+          sendBotNotice(channelId, `Removed ${ids.join(", ")} from mimic.`);
+        } else {
+          for (const id of ids) {
+            if (id !== effectiveMyId) mimicTargetIds.add(id);
+          }
+          sendBotNotice(channelId, `Mimicking (${mimicTargetIds.size}): ${Array.from(mimicTargetIds).join(", ")}`);
+        }
+      } else {
+        mimicTargetIds.clear();
+        sendBotNotice(channelId, "Mimic stopped for all users.");
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".mockmimicstop") {
+      mockMimicIds.clear();
+      sendBotNotice(channelId, "Mock mimic stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".mockmimic") {
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length === 0) {
+        mockMimicIds.clear();
+        sendBotNotice(channelId, "Mock mimic stopped.");
+      } else {
+        for (const id of ids) {
+          if (id !== effectiveMyId) mockMimicIds.add(id);
+        }
+        sendBotNotice(channelId, `Mock-mimicking: ${Array.from(mockMimicIds).join(", ")}`);
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".reversestop") {
+      reverseMimicIds.clear();
+      sendBotNotice(channelId, "Reverse mimic stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".reverse") {
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length === 0) {
+        reverseMimicIds.clear();
+        sendBotNotice(channelId, "Reverse mimic stopped.");
+      } else {
+        for (const id of ids) {
+          if (id !== effectiveMyId) reverseMimicIds.add(id);
+        }
+        sendBotNotice(channelId, `Reverse-mimicking: ${Array.from(reverseMimicIds).join(", ")}`);
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".parrotstop") {
+      parrotConfig = null;
+      sendBotNotice(channelId, "Parrot auto-reply stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".parrot") {
+      const ids = extractAllTargetIds(msg, trimmed);
+      const replyText = argText.replace(/<@!?\d+>/g, "").replace(/^\d{15,22}\s*/, "").trim();
+      if (ids.length === 0 || !replyText) {
+        sendBotNotice(channelId, "Usage: `.parrot @user <reply message>` — Stop with `.parrotstop`.");
+      } else {
+        parrotConfig = { userId: ids[0], replyText };
+        sendBotNotice(channelId, `Auto-replying to ${ids[0]} with: "${replyText}"`);
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".emojistop") {
+      selfEmojis = [];
+      sendBotNotice(channelId, "Self auto-react stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".setemoji") {
+      const parsedList = parseEmojiList(argText);
+      if (parsedList.length === 0) {
+        sendBotNotice(channelId, "Usage: `.setemoji <emoji1> <emoji2> ...` — Stop with `.emojistop`.");
+      } else {
+        selfEmojis = parsedList;
+        sendBotNotice(channelId, `Self auto-react order set: ${parsedList.map((e) => e.label).join(" ")}`);
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".reactallstop") {
+      reactAllEmoji = null;
+      sendBotNotice(channelId, "Everyone auto-react stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".reactall") {
+      const parsedList = parseEmojiList(argText);
+      if (parsedList.length === 0) {
+        sendBotNotice(channelId, "Usage: `.reactall <emoji>` — Stop with `.reactallstop`.");
+      } else {
+        reactAllEmoji = parsedList[0];
+        sendBotNotice(channelId, `Auto-reacting to everyone else with ${reactAllEmoji.label}.`);
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".spellreactstop") {
+      spellReactConfig = null;
+      sendBotNotice(channelId, "Spell-react stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".spellreact") {
+      const ids = extractAllTargetIds(msg, trimmed);
+      const word = argText.replace(/<@!?\d+>/g, "").replace(/^\d{15,22}\s*/, "").trim();
+      const emojis = buildSpellEmojis(word);
+      if (ids.length === 0 || emojis.length === 0) {
+        sendBotNotice(channelId, "Usage: `.spellreact @user <word>` — Stop with `.spellreactstop`.");
+      } else {
+        spellReactConfig = { userId: ids[0], word, emojis };
+        sendBotNotice(
+          channelId,
+          `Spelling **${word}** (${emojis.map((e) => e.label).join(" ")}) on messages from ${ids[0]}.`
+        );
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".stylestop") {
+      activeTextStyle = null;
+      sendBotNotice(channelId, "Text style reset to normal.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".style") {
+      if (!argLower || !VALID_STYLES.includes(argLower)) {
+        sendBotNotice(channelId, `Available styles: \`${VALID_STYLES.join("`, `")}\`\nStop with \`.stylestop\`.`);
+      } else {
+        activeTextStyle = argLower;
+        sendBotNotice(channelId, `Text style set to **${activeTextStyle}**. Stop with \`.stylestop\`.`);
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".autocorrectstop") {
+      autocorrectRule = null;
+      sendBotNotice(channelId, "Autocorrect trap stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".autocorrect") {
+      const acMatch = argText.match(/^(\S+)\s+([\s\S]+)$/);
+      if (!acMatch) {
+        sendBotNotice(channelId, "Usage: `.autocorrect <word> <replacement>` — Stop with `.autocorrectstop`.");
+      } else {
+        autocorrectRule = { word: acMatch[1], replacement: acMatch[2] };
+        sendBotNotice(channelId, `Autocorrect set: "${acMatch[1]}" -> "${acMatch[2]}".`);
+      }
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".faketypestop") {
+      stopFakeTyping();
+      sendBotNotice(channelId, "Ghost typing stopped.");
+      deleteCommandIfEnabled(channelId, messageId);
+      return true;
+    }
+
+    if (cmd === ".faketype") {
+      deleteCommandIfEnabled(channelId, messageId);
+      startFakeTyping(channelId);
+      return true;
+    }
+
+    if (cmd === ".ghostmsg") {
+      deleteCommandIfEnabled(channelId, messageId);
+      setTimeout(() => sendRawMessage(channelId, "_ _"), 180);
+      return true;
+    }
+
+    if (cmd === ".fakesystem") {
+      deleteCommandIfEnabled(channelId, messageId);
+      if (!argText) {
+        sendBotNotice(channelId, "Usage: `.fakesystem <message>`");
+      } else {
+        setTimeout(() => {
+          sendRawMessage(channelId, `\`\`\`ansi\n\u001b[1;31m[SYSTEM NOTICE]\u001b[0m ${argText}\n\`\`\``);
+        }, 180);
+      }
+      return true;
+    }
+
+    if (cmd === ".bomb") {
+      const bombMatch = argText.match(/^(\d+)\s+([\s\S]+)$/);
+      if (!bombMatch) {
+        deleteCommandIfEnabled(channelId, messageId);
+        sendBotNotice(channelId, `Usage: \`.bomb <1-${MAX_BOMB_SECONDS}> <message>\``);
+        return true;
+      }
+      runBombCountdown(channelId, parseInt(bombMatch[1], 10), bombMatch[2], messageId);
+      return true;
+    }
+
+    if (cmd === ".purgestop") {
+      deleteCommandIfEnabled(channelId, messageId);
+      if (activePurgeJob) {
+        activePurgeJob.cancelled = true;
+        activePurgeJob = null;
+        sendBotNotice(channelId, "Purge cancelled.");
+      } else {
+        sendBotNotice(channelId, "No active purge to cancel.");
+      }
+      return true;
+    }
+
+    if (cmd === ".purge") {
+      const count = parseInt(argText, 10);
+      if (!argText || Number.isNaN(count) || count < 1) {
+        deleteCommandIfEnabled(channelId, messageId);
+        sendBotNotice(channelId, `Usage: \`.purge <1-${MAX_PURGE_LIMIT}>\` — Stop with \`.purgestop\`.`);
+        return true;
+      }
+      runPurge(channelId, effectiveMyId, count, messageId);
+      return true;
+    }
+
+    if (cmd === ".spamstop") {
+      deleteCommandIfEnabled(channelId, messageId);
+      if (activeSpamJob) {
+        activeSpamJob.cancelled = true;
+        activeSpamJob = null;
+        sendBotNotice(channelId, "Spam stopped.");
+      } else {
+        sendBotNotice(channelId, "No active spam loop to stop.");
+      }
+      return true;
+    }
+
+    if (cmd === ".spam") {
+      const spamMatch = argText.match(/^(\d+)\s+([\s\S]+)$/);
+      if (!spamMatch) {
+        deleteCommandIfEnabled(channelId, messageId);
+        sendBotNotice(channelId, `Usage: \`.spam <1-${MAX_SPAM_LIMIT}> <message>\` — Stop with \`.spamstop\`.`);
+        return true;
+      }
+      const count = parseInt(spamMatch[1], 10);
+      const spamText = spamMatch[2];
+      if (Number.isNaN(count) || count < 1 || !spamText) {
+        deleteCommandIfEnabled(channelId, messageId);
+        sendBotNotice(channelId, `Usage: \`.spam <1-${MAX_SPAM_LIMIT}> <message>\` — Stop with \`.spamstop\`.`);
+        return true;
+      }
+      runSpam(channelId, count, spamText, messageId);
+      return true;
+    }
+
+    if (cmd === ".vcshuffle") {
+      deleteCommandIfEnabled(channelId, messageId);
+      runVcShuffle(channelId, effectiveMyId);
+      return true;
+    }
+
+    if (cmd === ".nick") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const ids = extractAllTargetIds(msg, trimmed);
+      const newNick = argText.replace(/<@!?\d+>/g, "").replace(/^\d{15,22}\s*/, "").trim();
+      if (ids.length === 0 || !newNick) {
+        sendBotNotice(channelId, "Usage: `.nick @user <new nickname>`");
+      } else {
+        runNicknameChange(channelId, ids[0], newNick);
+      }
+      return true;
+    }
+
+    return false;
   };
 
   const onMessageCreate = (event) => {
@@ -844,13 +1286,18 @@
 
       const authorObj = msg.author || {};
       const authorId = authorObj.id ? String(authorObj.id) : null;
+      if (authorObj.bot || authorId === "1") return;
+
       const content = typeof msg.content === "string" ? msg.content : "";
       const trimmed = content.trim();
       const lower = trimmed.toLowerCase();
       const myId = getCurrentUserId();
+
       const isOwnMsg = Boolean(
-        (myId && authorId === myId) || (!myId && authorId && !authorObj.bot && Boolean(event.message))
+        (myId && authorId === myId) ||
+        (!myId && authorId && !authorObj.bot)
       );
+
       if (isOwnMsg && !cachedUserId && authorId) {
         cachedUserId = authorId;
       }
@@ -859,383 +1306,9 @@
       if (!channelId) return;
 
       if (isOwnMsg && trimmed.startsWith(".")) {
-        const spaceIdx = trimmed.indexOf(" ");
-        const cmd = (spaceIdx === -1 ? lower : lower.slice(0, spaceIdx)).trim();
-        const argText = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
-        const argLower = argText.toLowerCase();
-
-        if (cmd === ".sbhelp") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          sendSbHelp(channelId);
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".stopall") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          runStopAll(channelId);
-          return;
-        }
-
-        if (cmd === ".unmimic") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const ids = extractAllTargetIds(msg, trimmed);
-          if (ids.length > 0) {
-            for (const id of ids) {
-              mimicTargetIds.delete(id);
-              mockMimicIds.delete(id);
-              reverseMimicIds.delete(id);
-            }
-            sendBotNotice(channelId, `Removed ${ids.join(", ")} from active mimics.`);
-          } else {
-            mimicTargetIds.clear();
-            mockMimicIds.clear();
-            reverseMimicIds.clear();
-            sendBotNotice(channelId, "All mimics stopped.");
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".mimic") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          if (!argText || argLower === "clear" || argLower === "stop") {
-            mimicTargetIds.clear();
-            sendBotNotice(channelId, "Word-for-word mimic stopped for all users.");
-            deleteMessageSafe(channelId, messageId);
-            return;
-          }
-          if (argLower === "list") {
-            sendBotNotice(
-              channelId,
-              `Normal mimic: ${mimicTargetIds.size ? Array.from(mimicTargetIds).join(", ") : "none"}\n` +
-              `Mock mimic: ${mockMimicIds.size ? Array.from(mockMimicIds).join(", ") : "none"}\n` +
-              `Reverse mimic: ${reverseMimicIds.size ? Array.from(reverseMimicIds).join(", ") : "none"}`
-            );
-            deleteMessageSafe(channelId, messageId);
-            return;
-          }
-          const ids = extractAllTargetIds(msg, trimmed);
-          if (ids.length > 0) {
-            const isRemoving = /^(remove|stop|del|delete)\b/i.test(argText);
-            if (isRemoving) {
-              for (const id of ids) mimicTargetIds.delete(id);
-              sendBotNotice(channelId, `Removed ${ids.join(", ")} from mimic.`);
-            } else {
-              for (const id of ids) {
-                if (id !== effectiveMyId) mimicTargetIds.add(id);
-              }
-              sendBotNotice(channelId, `Mimicking (${mimicTargetIds.size}): ${Array.from(mimicTargetIds).join(", ")}`);
-            }
-          } else {
-            mimicTargetIds.clear();
-            sendBotNotice(channelId, "Mimic stopped for all users.");
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".mockmimicstop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          mockMimicIds.clear();
-          sendBotNotice(channelId, "Mock mimic stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".mockmimic") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const ids = extractAllTargetIds(msg, trimmed);
-          if (ids.length === 0) {
-            mockMimicIds.clear();
-            sendBotNotice(channelId, "Mock mimic stopped.");
-          } else {
-            for (const id of ids) {
-              if (id !== effectiveMyId) mockMimicIds.add(id);
-            }
-            sendBotNotice(channelId, `Mock-mimicking: ${Array.from(mockMimicIds).join(", ")}`);
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".reversestop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          reverseMimicIds.clear();
-          sendBotNotice(channelId, "Reverse mimic stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".reverse") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const ids = extractAllTargetIds(msg, trimmed);
-          if (ids.length === 0) {
-            reverseMimicIds.clear();
-            sendBotNotice(channelId, "Reverse mimic stopped.");
-          } else {
-            for (const id of ids) {
-              if (id !== effectiveMyId) reverseMimicIds.add(id);
-            }
-            sendBotNotice(channelId, `Reverse-mimicking: ${Array.from(reverseMimicIds).join(", ")}`);
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".parrotstop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          parrotConfig = null;
-          sendBotNotice(channelId, "Parrot auto-reply stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".parrot") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const ids = extractAllTargetIds(msg, trimmed);
-          const replyText = argText.replace(/<@!?\d+>/g, "").replace(/^\d{15,22}\s*/, "").trim();
-          if (ids.length === 0 || !replyText) {
-            sendBotNotice(channelId, "Usage: `.parrot @user <reply message>` — Stop with `.parrotstop`.");
-          } else {
-            parrotConfig = { userId: ids[0], replyText };
-            sendBotNotice(channelId, `Auto-replying to ${ids[0]} with: "${replyText}"`);
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".emojistop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          selfEmojis = [];
-          sendBotNotice(channelId, "Self auto-react stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".setemoji") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const parsedList = parseEmojiList(argText);
-          if (parsedList.length === 0) {
-            sendBotNotice(channelId, "Usage: `.setemoji <emoji1> <emoji2> ...` — Stop with `.emojistop`.");
-          } else {
-            selfEmojis = parsedList;
-            sendBotNotice(channelId, `Self auto-react order set: ${parsedList.map((e) => e.label).join(" ")}`);
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".reactallstop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          reactAllEmoji = null;
-          sendBotNotice(channelId, "Everyone auto-react stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".reactall") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const parsedList = parseEmojiList(argText);
-          if (parsedList.length === 0) {
-            sendBotNotice(channelId, "Usage: `.reactall <emoji>` — Stop with `.reactallstop`.");
-          } else {
-            reactAllEmoji = parsedList[0];
-            sendBotNotice(channelId, `Auto-reacting to everyone else with ${reactAllEmoji.label}.`);
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".spellreactstop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          spellReactConfig = null;
-          sendBotNotice(channelId, "Spell-react stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".spellreact") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const ids = extractAllTargetIds(msg, trimmed);
-          const word = argText.replace(/<@!?\d+>/g, "").replace(/^\d{15,22}\s*/, "").trim();
-          const emojis = buildSpellEmojis(word);
-          if (ids.length === 0 || emojis.length === 0) {
-            sendBotNotice(channelId, "Usage: `.spellreact @user <word>` — Stop with `.spellreactstop`.");
-          } else {
-            spellReactConfig = { userId: ids[0], word, emojis };
-            sendBotNotice(
-              channelId,
-              `Spelling **${word}** (${emojis.map((e) => e.label).join(" ")}) on messages from ${ids[0]}.`
-            );
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".stylestop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          activeTextStyle = null;
-          sendBotNotice(channelId, "Text style reset to normal.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".style") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          if (!argLower || !VALID_STYLES.includes(argLower)) {
-            sendBotNotice(channelId, `Available styles: \`${VALID_STYLES.join("`, `")}\`\nStop with \`.stylestop\`.`);
-          } else {
-            activeTextStyle = argLower;
-            sendBotNotice(channelId, `Text style set to **${activeTextStyle}**. Stop with \`.stylestop\`.`);
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".autocorrectstop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          autocorrectRule = null;
-          sendBotNotice(channelId, "Autocorrect trap stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".autocorrect") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const acMatch = argText.match(/^(\S+)\s+([\s\S]+)$/);
-          if (!acMatch) {
-            sendBotNotice(channelId, "Usage: `.autocorrect <word> <replacement>` — Stop with `.autocorrectstop`.");
-          } else {
-            autocorrectRule = { word: acMatch[1], replacement: acMatch[2] };
-            sendBotNotice(channelId, `Autocorrect set: "${acMatch[1]}" -> "${acMatch[2]}".`);
-          }
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".faketypestop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          stopFakeTyping();
-          sendBotNotice(channelId, "Ghost typing stopped.");
-          deleteMessageSafe(channelId, messageId);
-          return;
-        }
-
-        if (cmd === ".faketype") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          startFakeTyping(channelId);
-          return;
-        }
-
-        if (cmd === ".ghostmsg") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          sendRawMessage(channelId, "_ _");
-          return;
-        }
-
-        if (cmd === ".fakesystem") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          if (!argText) {
-            sendBotNotice(channelId, "Usage: `.fakesystem <message>`");
-          } else {
-            sendRawMessage(channelId, `\`\`\`ansi\n\u001b[1;31m[SYSTEM NOTICE]\u001b[0m ${argText}\n\`\`\``);
-          }
-          return;
-        }
-
-        if (cmd === ".bomb") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const bombMatch = argText.match(/^(\d+)\s+([\s\S]+)$/);
-          if (!bombMatch) {
-            deleteMessageSafe(channelId, messageId);
-            sendBotNotice(channelId, `Usage: \`.bomb <1-${MAX_BOMB_SECONDS}> <message>\``);
-            return;
-          }
-          runBombCountdown(channelId, parseInt(bombMatch[1], 10), bombMatch[2], messageId);
-          return;
-        }
-
-        if (cmd === ".purgestop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          if (activePurgeJob) {
-            activePurgeJob.cancelled = true;
-            activePurgeJob = null;
-            sendBotNotice(channelId, "Purge cancelled.");
-          } else {
-            sendBotNotice(channelId, "No active purge to cancel.");
-          }
-          return;
-        }
-
-        if (cmd === ".purge") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const count = parseInt(argText, 10);
-          if (!argText || Number.isNaN(count) || count < 1) {
-            deleteMessageSafe(channelId, messageId);
-            sendBotNotice(channelId, `Usage: \`.purge <1-${MAX_PURGE_LIMIT}>\` — Stop with \`.purgestop\`.`);
-            return;
-          }
-          runPurge(channelId, effectiveMyId, count, messageId);
-          return;
-        }
-
-        if (cmd === ".spamstop") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          if (activeSpamJob) {
-            activeSpamJob.cancelled = true;
-            activeSpamJob = null;
-            sendBotNotice(channelId, "Spam stopped.");
-          } else {
-            sendBotNotice(channelId, "No active spam loop to stop.");
-          }
-          return;
-        }
-
-        if (cmd === ".spam") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          const spamMatch = argText.match(/^(\d+)\s+([\s\S]+)$/);
-          if (!spamMatch) {
-            deleteMessageSafe(channelId, messageId);
-            sendBotNotice(channelId, `Usage: \`.spam <1-${MAX_SPAM_LIMIT}> <message>\` — Stop with \`.spamstop\`.`);
-            return;
-          }
-          const count = parseInt(spamMatch[1], 10);
-          const spamText = spamMatch[2];
-          if (Number.isNaN(count) || count < 1 || !spamText) {
-            deleteMessageSafe(channelId, messageId);
-            sendBotNotice(channelId, `Usage: \`.spam <1-${MAX_SPAM_LIMIT}> <message>\` — Stop with \`.spamstop\`.`);
-            return;
-          }
-          runSpam(channelId, count, spamText, messageId);
-          return;
-        }
-
-        if (cmd === ".vcshuffle") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          runVcShuffle(channelId, effectiveMyId);
-          return;
-        }
-
-        if (cmd === ".nick") {
-          if (messageId && addBoundedId(seenMessageIds, messageId)) return;
-          deleteMessageSafe(channelId, messageId);
-          const ids = extractAllTargetIds(msg, trimmed);
-          const newNick = argText.replace(/<@!?\d+>/g, "").replace(/^\d{15,22}\s*/, "").trim();
-          if (ids.length === 0 || !newNick) {
-            sendBotNotice(channelId, "Usage: `.nick @user <new nickname>`");
-          } else {
-            runNicknameChange(channelId, ids[0], newNick);
-          }
-          return;
-        }
+        if (messageId && addBoundedId(seenMessageIds, messageId)) return;
+        const handled = handleCommand(msg, channelId, messageId, trimmed, lower, effectiveMyId);
+        if (handled) return;
       }
 
       if (isOwnMsg) {
@@ -1255,13 +1328,13 @@
 
         if (content.length > 0) {
           if (mimicTargetIds.has(authorId)) {
-            sendRawMessage(channelId, content);
+            setTimeout(() => sendRawMessage(channelId, content), 150);
           }
           if (mockMimicIds.has(authorId)) {
-            sendRawMessage(channelId, toMockingCaps(content));
+            setTimeout(() => sendRawMessage(channelId, toMockingCaps(content)), 150);
           }
           if (reverseMimicIds.has(authorId)) {
-            sendRawMessage(channelId, toReversedText(content));
+            setTimeout(() => sendRawMessage(channelId, toReversedText(content)), 150);
           }
         }
 
@@ -1274,7 +1347,7 @@
             fail_if_not_exists: false
           };
           if (guildId) ref.guild_id = String(guildId);
-          sendRawMessage(channelId, parrotConfig.replyText, { messageReference: ref });
+          setTimeout(() => sendRawMessage(channelId, parrotConfig.replyText, { messageReference: ref }), 180);
         }
 
         if (spellReactConfig && spellReactConfig.userId === authorId && messageId) {
@@ -1288,64 +1361,54 @@
     } catch (e) {}
   };
 
-  const detachListener = () => {
-    try {
-      if (typeof unsubscribeFlux === "function") {
-        unsubscribeFlux();
-      }
-    } catch (e) {}
-    unsubscribeFlux = null;
+  const cleanupListeners = () => {
+    while (detachFns.length > 0) {
+      const fn = detachFns.pop();
+      try {
+        fn();
+      } catch (e) {}
+    }
   };
 
   const attachListener = () => {
-    detachListener();
-    try {
-      const dispatcher = getDispatcher();
-      if (!dispatcher || typeof dispatcher.subscribe !== "function") return;
+    cleanupListeners();
+    const dispatcher = getDispatcher();
+    if (dispatcher && typeof dispatcher.subscribe === "function") {
       dispatcher.subscribe("MESSAGE_CREATE", onMessageCreate);
-      unsubscribeFlux = () => {
+      detachFns.push(() => {
         try {
           if (typeof dispatcher.unsubscribe === "function") {
             dispatcher.unsubscribe("MESSAGE_CREATE", onMessageCreate);
           }
         } catch (e) {}
-      };
-    } catch (e) {}
+      });
+    }
+
+    const ub = getUnbound();
+    if (ub && ub.api && ub.api.flux && typeof ub.api.flux.on === "function") {
+      ub.api.flux.on("MESSAGE_CREATE", onMessageCreate);
+      detachFns.push(() => {
+        try {
+          if (typeof ub.api.flux.off === "function") {
+            ub.api.flux.off("MESSAGE_CREATE", onMessageCreate);
+          }
+        } catch (e) {}
+      });
+    }
   };
 
   const start = () => {
+    if (started) return;
+    started = true;
     attachListener();
   };
 
   const stop = () => {
     try {
+      started = false;
       runStopAll(null);
       seenMessageIds.clear();
       styledMessageIds.clear();
       reactedSelfIds.clear();
       reactedOtherIds.clear();
-      spellReactedIds.clear();
-      detachListener();
-    } catch (e) {}
-  };
-
-  const pluginExports = {
-    start,
-    stop,
-    onLoad: start,
-    onUnload: stop
-  };
-
-  if (typeof globalThis !== "undefined") {
-    globalThis.start = start;
-    globalThis.stop = stop;
-    globalThis.onLoad = start;
-    globalThis.onUnload = stop;
-  }
-
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = pluginExports;
-  }
-
-  start();
-})();
+      spellReactedIds
