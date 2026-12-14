@@ -31,6 +31,7 @@
   let activeSpamJob = null;
   let fakeTypeInterval = null;
   let detachFns = [];
+  let sendPatchUnpatch = null;
   let started = false;
 
   const getUnbound = () => {
@@ -186,8 +187,15 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   const makeNonce = () => {
-    const big = (BigInt(Date.now() - 1420070400000) << 22n) + BigInt(Math.floor(Math.random() * 4194303));
-    return big.toString();
+    try {
+      if (typeof BigInt === "function") {
+        const big =
+          (BigInt(Math.max(0, Date.now() - 1420070400000)) << 22n) +
+          BigInt(Math.floor(Math.random() * 4194303));
+        return big.toString();
+      }
+    } catch (e) {}
+    return String(Date.now()) + String(Math.floor(Math.random() * 100000));
   };
 
   const addBoundedId = (set, id) => {
@@ -363,7 +371,7 @@
   const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   const applyAutocorrect = (text) => {
-    if (!autocorrectRule || !autocorrectRule.word) return text;
+    if (!autocorrectRule || !autocorrectRule.word || typeof text !== "string") return text;
     try {
       const pattern = new RegExp(`\\b${escapeRegex(autocorrectRule.word)}\\b`, "gi");
       return text.replace(pattern, autocorrectRule.replacement);
@@ -419,16 +427,103 @@
     }
   };
 
-  const applyOutgoingTextTransforms = (channelId, messageId, rawContent) => {
+  const computeTransformedContent = (rawContent) => {
+    if (typeof rawContent !== "string") return rawContent;
+    if (!activeTextStyle && !autocorrectRule) return rawContent;
+    if (rawContent.trim().startsWith(".")) return rawContent;
+
+    let updated = rawContent;
+    if (autocorrectRule) updated = applyAutocorrect(updated);
+    if (activeTextStyle) updated = transformTextStyle(updated, activeTextStyle);
+    return updated;
+  };
+
+  const transformSendArgsInPlace = (args) => {
+    try {
+      if (!Array.isArray(args) || args.length < 2) return;
+      if (!activeTextStyle && !autocorrectRule) return;
+
+      const msgPayload = args[1];
+      if (!msgPayload || typeof msgPayload.content !== "string") return;
+      if (msgPayload.content.trim().startsWith(".")) return;
+
+      const nextContent = computeTransformedContent(msgPayload.content);
+      if (typeof nextContent === "string" && nextContent !== msgPayload.content) {
+        msgPayload.content = nextContent;
+        const nonce =
+          (args[3] && args[3].nonce) ||
+          msgPayload.nonce ||
+          null;
+        if (nonce) {
+          addBoundedId(styledMessageIds, nonce);
+        }
+      }
+    } catch (e) {}
+  };
+
+  const attachSendMessageInterceptor = () => {
+    if (typeof sendPatchUnpatch === "function") {
+      try {
+        sendPatchUnpatch();
+      } catch (e) {}
+      sendPatchUnpatch = null;
+    }
+
+    try {
+      const messagesModule = getMessageActions();
+      if (!messagesModule || typeof messagesModule.sendMessage !== "function") return;
+
+      const ub = getUnbound();
+      const patcher =
+        (ub && ub.patcher) ||
+        (ub && ub.api && ub.api.patcher) ||
+        safeFindByProps("before", "after", "instead");
+
+      if (patcher && typeof patcher.before === "function") {
+        const unpatch = patcher.before(messagesModule, "sendMessage", (data) => {
+          if (!started) return;
+          if (data && Array.isArray(data.args)) {
+            transformSendArgsInPlace(data.args);
+          } else if (arguments.length > 0 && Array.isArray(arguments[0])) {
+            transformSendArgsInPlace(arguments[0]);
+          }
+        });
+        sendPatchUnpatch = () => {
+          try {
+            if (typeof unpatch === "function") unpatch();
+          } catch (e) {}
+        };
+        return;
+      }
+
+      const originalSend = messagesModule.sendMessage;
+      if (!originalSend.__sbSuiteWrapped) {
+        const wrappedSend = function (...args) {
+          if (started) {
+            transformSendArgsInPlace(args);
+          }
+          return originalSend.apply(this, args);
+        };
+        wrappedSend.__sbSuiteWrapped = true;
+        messagesModule.sendMessage = wrappedSend;
+        sendPatchUnpatch = () => {
+          try {
+            if (messagesModule.sendMessage === wrappedSend) {
+              messagesModule.sendMessage = originalSend;
+            }
+          } catch (e) {}
+        };
+      }
+    } catch (e) {}
+  };
+
+  const applyOutgoingTextTransformsFallback = (channelId, messageId, rawContent) => {
     if (!channelId || !messageId || typeof rawContent !== "string") return;
     if (!activeTextStyle && !autocorrectRule) return;
     if (rawContent.trim().startsWith(".")) return;
     if (addBoundedId(styledMessageIds, messageId)) return;
 
-    let updated = rawContent;
-    if (autocorrectRule) updated = applyAutocorrect(updated);
-    if (activeTextStyle) updated = transformTextStyle(updated, activeTextStyle);
-
+    const updated = computeTransformedContent(rawContent);
     if (updated && updated !== rawContent) {
       setTimeout(() => {
         editMessageSafe(channelId, messageId, updated);
@@ -596,7 +691,7 @@
         if (excludeMessageId && msgId === String(excludeMessageId)) continue;
 
         const authorId = msg.author && msg.author.id ? String(msg.author.id) : null;
-        if (authorId && authorId === myId && !ownIds.includes(msgId)) {
+        if (authorId && myId && authorId === myId && !ownIds.includes(msgId)) {
           ownIds.push(msgId);
         }
       }
@@ -876,7 +971,7 @@
       "• `.spellreact @user <word>` — Spell a word with letter emojis on their messages (`.spellreactstop` to stop)",
       "",
       "**Text Styles & Chat Pranks:**",
-      "• `.style <bold|italic|bolditalic|strike|spoiler|code|mock|small|vapor|uwu>` — Style outgoing text (`.stylestop` to reset)",
+      "• `.style <bold|italic|bolditalic|strike|spoiler|code|mock|small|vapor|uwu>` — Send outgoing text in style (`.stylestop` to reset)",
       "• `.autocorrect <word> <replacement>` — Swap a word in your messages before sending (`.autocorrectstop` to stop)",
       "• `.faketype` / `.faketypestop` — Toggle endless typing indicator",
       "• `.ghostmsg` — Send an invisible blank message",
@@ -1307,8 +1402,8 @@
       }
 
       if (isOwnMsg) {
-        if (messageId) {
-          applyOutgoingTextTransforms(channelId, messageId, content);
+        if (messageId && (!nonce || !styledMessageIds.has(nonce))) {
+          applyOutgoingTextTransformsFallback(channelId, messageId, content);
         }
         if (selfEmojis.length > 0 && messageId) {
           if (!addBoundedId(seenMessageIds, messageId)) {
@@ -1357,6 +1452,13 @@
   };
 
   const cleanupListeners = () => {
+    if (typeof sendPatchUnpatch === "function") {
+      try {
+        sendPatchUnpatch();
+      } catch (e) {}
+      sendPatchUnpatch = null;
+    }
+
     while (detachFns.length > 0) {
       const fn = detachFns.pop();
       try {
@@ -1367,6 +1469,8 @@
 
   const attachListener = () => {
     cleanupListeners();
+    attachSendMessageInterceptor();
+
     const dispatcher = getDispatcher();
     if (dispatcher && typeof dispatcher.subscribe === "function") {
       dispatcher.subscribe("MESSAGE_CREATE", onMessageCreate);
