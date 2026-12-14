@@ -438,12 +438,24 @@
     return updated;
   };
 
+  const findMessagePayloadObject = (args) => {
+    if (!Array.isArray(args)) return null;
+    for (let i = 0; i < args.length; i++) {
+      const item = args[i];
+      if (!item || typeof item !== "object") continue;
+      if (typeof item.content === "string") return item;
+      if (item.message && typeof item.message.content === "string") return item.message;
+      if (item.payload && typeof item.payload.content === "string") return item.payload;
+    }
+    return null;
+  };
+
   const transformSendArgsInPlace = (args) => {
     try {
-      if (!Array.isArray(args) || args.length < 2) return;
+      if (!Array.isArray(args)) return;
       if (!activeTextStyle && !autocorrectRule) return;
 
-      const msgPayload = args[1];
+      const msgPayload = findMessagePayloadObject(args);
       if (!msgPayload || typeof msgPayload.content !== "string") return;
       if (msgPayload.content.trim().startsWith(".")) return;
 
@@ -482,7 +494,9 @@
       if (patcher && typeof patcher.before === "function") {
         const unpatch = patcher.before(messagesModule, "sendMessage", (data) => {
           if (!started) return;
-          if (data && Array.isArray(data.args)) {
+          if (Array.isArray(data)) {
+            transformSendArgsInPlace(data);
+          } else if (data && Array.isArray(data.args)) {
             transformSendArgsInPlace(data.args);
           } else if (arguments.length > 0 && Array.isArray(arguments[0])) {
             transformSendArgsInPlace(arguments[0]);
@@ -515,20 +529,6 @@
         };
       }
     } catch (e) {}
-  };
-
-  const applyOutgoingTextTransformsFallback = (channelId, messageId, rawContent) => {
-    if (!channelId || !messageId || typeof rawContent !== "string") return;
-    if (!activeTextStyle && !autocorrectRule) return;
-    if (rawContent.trim().startsWith(".")) return;
-    if (addBoundedId(styledMessageIds, messageId)) return;
-
-    const updated = computeTransformedContent(rawContent);
-    if (updated && updated !== rawContent) {
-      setTimeout(() => {
-        editMessageSafe(channelId, messageId, updated);
-      }, 220);
-    }
   };
 
   const LETTER_EMOJIS = {
@@ -1402,9 +1402,6 @@
       }
 
       if (isOwnMsg) {
-        if (messageId && (!nonce || !styledMessageIds.has(nonce))) {
-          applyOutgoingTextTransformsFallback(channelId, messageId, content);
-        }
         if (selfEmojis.length > 0 && messageId) {
           if (!addBoundedId(seenMessageIds, messageId)) {
             reactOrderedToMessage(channelId, messageId, selfEmojis, reactedSelfIds);
