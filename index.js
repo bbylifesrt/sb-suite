@@ -5,6 +5,7 @@
   const MAX_SPAM_LIMIT = 100;
   const SPAM_DELAY_MS = 260;
   const MAX_BOMB_SECONDS = 30;
+  const MAX_SLOWMODE_SECONDS = 21600;
 
   const seenMessageIds = new Set();
   const styledMessageIds = new Set();
@@ -15,7 +16,10 @@
   const mimicTargetIds = new Set();
   const mockMimicIds = new Set();
   const reverseMimicIds = new Set();
+  const afkNotifiedUsers = new Set();
 
+  const snipedDeletes = new Map();
+  const snipedEdits = new Map();
   const pendingBombs = new Map();
 
   let cachedUserId = null;
@@ -25,6 +29,9 @@
   let autocorrectRule = null;
   let spellReactConfig = null;
   let parrotConfig = null;
+  let afkConfig = null;
+  let triggerConfig = null;
+  let reactWordConfig = null;
   let autoDeleteCommands = true;
 
   let activePurgeJob = null;
@@ -122,6 +129,30 @@
     );
   };
 
+  const getGuildStore = () => {
+    return (
+      safeFindByStoreName("GuildStore") ||
+      safeFindByProps("getGuild", "getGuilds") ||
+      safeFindByProps("getGuild")
+    );
+  };
+
+  const getGuildMemberStore = () => {
+    return (
+      safeFindByStoreName("GuildMemberStore") ||
+      safeFindByProps("getMember", "getNick") ||
+      safeFindByProps("getMember")
+    );
+  };
+
+  const getPermissionStore = () => {
+    return (
+      safeFindByStoreName("PermissionStore") ||
+      safeFindByProps("can", "getChannelPermissions") ||
+      safeFindByProps("can")
+    );
+  };
+
   const getReactionActions = () => {
     return (
       safeFindByProps("addReaction", "removeReaction") ||
@@ -163,9 +194,43 @@
   const getGuildMemberActions = () => {
     return (
       safeFindByProps("setChannel", "setServerMute") ||
+      safeFindByProps("setServerMute", "setServerDeaf") ||
       safeFindByProps("changeNickname") ||
       safeFindByProps("modifyGuildMember") ||
       safeFindByProps("setNick")
+    );
+  };
+
+  const getChannelActions = () => {
+    return (
+      safeFindByProps("updateSlowmode", "overwritePermissions") ||
+      safeFindByProps("editChannel", "overwritePermissions") ||
+      safeFindByProps("setChannelRateLimitPerUser") ||
+      safeFindByProps("updateChannel")
+    );
+  };
+
+  const getPinActions = () => {
+    return (
+      safeFindByProps("pinMessage", "unpinMessage") ||
+      safeFindByProps("pinMessage") ||
+      safeFindByProps("unpinMessage")
+    );
+  };
+
+  const getRoleActions = () => {
+    return (
+      safeFindByProps("updateRole", "deleteRole") ||
+      safeFindByProps("patchRole") ||
+      safeFindByProps("editRole")
+    );
+  };
+
+  const getReadStateActions = () => {
+    return (
+      safeFindByProps("ack", "bulkAck") ||
+      safeFindByProps("ackGuild", "ackChannel") ||
+      safeFindByProps("markAsRead")
     );
   };
 
@@ -182,6 +247,34 @@
       }
     } catch (e) {}
     return null;
+  };
+
+  const hasChannelPermission = (permissionName, channelOrGuild) => {
+    try {
+      const permStore = getPermissionStore();
+      if (!permStore || typeof permStore.can !== "function") return true;
+      const permsObj = safeFindByProps("ADMINISTRATOR", "MANAGE_MESSAGES", "MOVE_MEMBERS");
+      const bit = permsObj && permsObj[permissionName] ? permsObj[permissionName] : null;
+      if (bit && channelOrGuild) {
+        return Boolean(permStore.can(bit, channelOrGuild));
+      }
+      return Boolean(permStore.can(permissionName, channelOrGuild));
+    } catch (e) {
+      return true;
+    }
+  };
+
+  const snowflakeToDate = (idStr) => {
+    try {
+      if (!idStr || !/^\d{15,22}$/.test(String(idStr)) || typeof BigInt !== "function") {
+        return "Unknown";
+      }
+      const ms = Number((BigInt(String(idStr)) >> 22n) + 1420070400000n);
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? "Unknown" : d.toISOString().split("T")[0];
+    } catch (e) {
+      return "Unknown";
+    }
   };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -210,6 +303,19 @@
       }
     } catch (e) {}
     return false;
+  };
+
+  const setBoundedMap = (map, key, value) => {
+    if (!key) return;
+    try {
+      const k = String(key);
+      if (map.has(k)) map.delete(k);
+      map.set(k, value);
+      if (map.size > MAX_SEEN_IDS) {
+        const oldest = map.keys().next().value;
+        map.delete(oldest);
+      }
+    } catch (e) {}
   };
 
   const sendBotNotice = (channelId, text) => {
@@ -339,6 +445,11 @@
     S: "ˢ", T: "ᵀ", U: "ᵁ", V: "ⱽ", W: "ᵂ", X: "ˣ", Y: "ʸ", Z: "ᶻ"
   };
 
+  const LEET_MAP = {
+    a: "4", e: "3", i: "1", o: "0", s: "5", t: "7", b: "8", g: "9",
+    A: "4", E: "3", I: "1", O: "0", S: "5", T: "7", B: "8", G: "9"
+  };
+
   const VALID_STYLES = [
     "bold",
     "italic",
@@ -349,7 +460,10 @@
     "mock",
     "small",
     "vapor",
-    "uwu"
+    "uwu",
+    "clap",
+    "leet",
+    "piglatin"
   ];
 
   const toMockingCaps = (text) => {
@@ -367,6 +481,34 @@
   };
 
   const toReversedText = (text) => Array.from(String(text)).reverse().join("");
+
+  const toClapText = (text) =>
+    String(text)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .join(" 👏 ");
+
+  const toLeetText = (text) =>
+    String(text)
+      .split("")
+      .map((ch) => LEET_MAP[ch] || ch)
+      .join("");
+
+  const toPigLatinWord = (word) => {
+    if (!/^[a-zA-Z]+$/.test(word)) return word;
+    const match = word.match(/^([^aeiouAEIOU]+)(.*)$/);
+    if (!match) return `${word}way`;
+    const prefix = match[1];
+    const rest = match[2];
+    const isCapitalized = word[0] === word[0].toUpperCase();
+    const combined = `${rest}${prefix.toLowerCase()}ay`;
+    if (!isCapitalized) return combined;
+    return combined.charAt(0).toUpperCase() + combined.slice(1);
+  };
+
+  const toPigLatinText = (text) =>
+    String(text).replace(/[a-zA-Z]+/g, (w) => toPigLatinWord(w));
 
   const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -419,6 +561,12 @@
             .replace(/[RL]/g, "W")
             .replace(/n([aeiou])/gi, "ny$1")
             .replace(/ove/gi, "uv");
+        case "clap":
+          return toClapText(text);
+        case "leet":
+          return toLeetText(text);
+        case "piglatin":
+          return toPigLatinText(text);
         default:
           return text;
       }
@@ -462,10 +610,7 @@
       const nextContent = computeTransformedContent(msgPayload.content);
       if (typeof nextContent === "string" && nextContent !== msgPayload.content) {
         msgPayload.content = nextContent;
-        const nonce =
-          (args[3] && args[3].nonce) ||
-          msgPayload.nonce ||
-          null;
+        const nonce = (args[3] && args[3].nonce) || msgPayload.nonce || null;
         if (nonce) {
           addBoundedId(styledMessageIds, nonce);
         }
@@ -654,7 +799,7 @@
         if (match[1]) found.add(String(match[1]));
       }
 
-      const withoutCommand = content.replace(/^\.[a-z]+\b/i, "").replace(/<@!?\d+>/g, " ");
+      const withoutCommand = content.replace(/^\.[a-z0-9_]+\b/i, "").replace(/<@!?\d+>/g, " ");
       const idRegex = /\b(\d{15,22})\b/g;
       while ((match = idRegex.exec(withoutCommand)) !== null) {
         if (match[1]) found.add(String(match[1]));
@@ -830,12 +975,16 @@
       mimicTargetIds.clear();
       mockMimicIds.clear();
       reverseMimicIds.clear();
+      afkNotifiedUsers.clear();
       selfEmojis = [];
       reactAllEmoji = null;
       activeTextStyle = null;
       autocorrectRule = null;
       spellReactConfig = null;
       parrotConfig = null;
+      afkConfig = null;
+      triggerConfig = null;
+      reactWordConfig = null;
       pendingBombs.clear();
       stopFakeTyping();
 
@@ -849,7 +998,7 @@
       }
 
       if (channelId) {
-        sendBotNotice(channelId, "Stopped all active mimics, auto-reacts, styles, typing loops, purges, and spam jobs.");
+        sendBotNotice(channelId, "Stopped all active mimics, auto-reacts, styles, triggers, AFK, typing loops, purges, and spam jobs.");
       }
     } catch (e) {}
   };
@@ -866,6 +1015,11 @@
 
       if (!guildId || !voiceStateStore || !guildChannelsStore || !memberActions || typeof memberActions.setChannel !== "function") {
         sendBotNotice(channelId, "VC shuffle requires a server channel and Move Members permission.");
+        return;
+      }
+
+      if (!hasChannelPermission("MOVE_MEMBERS", currentChannel)) {
+        sendBotNotice(channelId, "Missing Move Members permission for `.vcshuffle`.");
         return;
       }
 
@@ -954,38 +1108,313 @@
     }
   };
 
+  const runVcKick = async (channelId, targetUserId) => {
+    try {
+      const channelStore = getChannelStore();
+      const memberActions = getGuildMemberActions();
+      const currentChannel = channelStore && channelStore.getChannel ? channelStore.getChannel(channelId) : null;
+      const guildId = currentChannel && currentChannel.guild_id ? String(currentChannel.guild_id) : null;
+
+      if (!guildId || !memberActions || typeof memberActions.setChannel !== "function") {
+        sendBotNotice(channelId, "VC kick requires a server channel and Move Members permission.");
+        return;
+      }
+      if (!hasChannelPermission("MOVE_MEMBERS", currentChannel)) {
+        sendBotNotice(channelId, "Missing Move Members permission for `.vckick`.");
+        return;
+      }
+      const res = memberActions.setChannel(guildId, targetUserId, null);
+      if (res && typeof res.catch === "function") await res.catch(() => {});
+      sendBotNotice(channelId, `Disconnected ${targetUserId} from voice.`);
+    } catch (e) {
+      sendBotNotice(channelId, "Failed to VC kick (check Move Members permission).");
+    }
+  };
+
+  const runVcMuteOrDeafen = async (channelId, targetUserId, mode) => {
+    try {
+      const channelStore = getChannelStore();
+      const voiceStateStore = getVoiceStateStore();
+      const memberActions = getGuildMemberActions();
+      const currentChannel = channelStore && channelStore.getChannel ? channelStore.getChannel(channelId) : null;
+      const guildId = currentChannel && currentChannel.guild_id ? String(currentChannel.guild_id) : null;
+
+      if (!guildId || !memberActions) {
+        sendBotNotice(channelId, "Voice moderation requires a server channel.");
+        return;
+      }
+
+      const vs =
+        voiceStateStore && typeof voiceStateStore.getVoiceStateForUser === "function"
+          ? voiceStateStore.getVoiceStateForUser(targetUserId)
+          : null;
+
+      if (mode === "mute") {
+        if (!hasChannelPermission("MUTE_MEMBERS", currentChannel)) {
+          sendBotNotice(channelId, "Missing Mute Members permission for `.vcmute`.");
+          return;
+        }
+        const nextMuted = !(vs && (vs.mute || vs.serverMute));
+        if (typeof memberActions.setServerMute === "function") {
+          const r = memberActions.setServerMute(guildId, targetUserId, nextMuted);
+          if (r && typeof r.catch === "function") await r.catch(() => {});
+        } else if (typeof memberActions.modifyGuildMember === "function") {
+          const r = memberActions.modifyGuildMember(guildId, targetUserId, { mute: nextMuted });
+          if (r && typeof r.catch === "function") await r.catch(() => {});
+        } else {
+          sendBotNotice(channelId, "Server mute action not available on this build.");
+          return;
+        }
+        sendBotNotice(channelId, `${nextMuted ? "Server-muted" : "Unmuted"} ${targetUserId}.`);
+      } else {
+        if (!hasChannelPermission("DEAFEN_MEMBERS", currentChannel)) {
+          sendBotNotice(channelId, "Missing Deafen Members permission for `.vcdeafen`.");
+          return;
+        }
+        const nextDeaf = !(vs && (vs.deaf || vs.serverDeaf));
+        if (typeof memberActions.setServerDeaf === "function") {
+          const r = memberActions.setServerDeaf(guildId, targetUserId, nextDeaf);
+          if (r && typeof r.catch === "function") await r.catch(() => {});
+        } else if (typeof memberActions.modifyGuildMember === "function") {
+          const r = memberActions.modifyGuildMember(guildId, targetUserId, { deaf: nextDeaf });
+          if (r && typeof r.catch === "function") await r.catch(() => {});
+        } else {
+          sendBotNotice(channelId, "Server deafen action not available on this build.");
+          return;
+        }
+        sendBotNotice(channelId, `${nextDeaf ? "Server-deafened" : "Undeafened"} ${targetUserId}.`);
+      }
+    } catch (e) {
+      sendBotNotice(channelId, "Voice moderation action failed (check permissions).");
+    }
+  };
+
+  const runPinAction = async (channelId, targetMessageId, shouldPin) => {
+    try {
+      const channelStore = getChannelStore();
+      const currentChannel = channelStore && channelStore.getChannel ? channelStore.getChannel(channelId) : null;
+      if (currentChannel && currentChannel.guild_id && !hasChannelPermission("MANAGE_MESSAGES", currentChannel)) {
+        sendBotNotice(channelId, "Missing Manage Messages permission for pin/unpin.");
+        return;
+      }
+
+      let msgId = targetMessageId;
+      if (!msgId) {
+        const ownIds = collectOwnMessageIds(channelId, getCurrentUserId(), null);
+        msgId = ownIds[0] || null;
+      }
+      if (!msgId) {
+        sendBotNotice(channelId, "Provide a message ID or send a message first.");
+        return;
+      }
+
+      const pinMod = getPinActions();
+      if (shouldPin && pinMod && typeof pinMod.pinMessage === "function") {
+        const r = pinMod.pinMessage({ id: String(channelId) }, String(msgId));
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+        sendBotNotice(channelId, `Pinned message ${msgId}.`);
+      } else if (!shouldPin && pinMod && typeof pinMod.unpinMessage === "function") {
+        const r = pinMod.unpinMessage({ id: String(channelId) }, String(msgId));
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+        sendBotNotice(channelId, `Unpinned message ${msgId}.`);
+      } else {
+        sendBotNotice(channelId, "Pin module not available on this build.");
+      }
+    } catch (e) {
+      sendBotNotice(channelId, "Pin/unpin failed (check Manage Messages permission).");
+    }
+  };
+
+  const runSlowmode = async (channelId, seconds) => {
+    try {
+      const channelStore = getChannelStore();
+      const chActions = getChannelActions();
+      const currentChannel = channelStore && channelStore.getChannel ? channelStore.getChannel(channelId) : null;
+      if (!currentChannel || !currentChannel.guild_id) {
+        sendBotNotice(channelId, "Slowmode only works inside a server channel.");
+        return;
+      }
+      if (!hasChannelPermission("MANAGE_CHANNELS", currentChannel)) {
+        sendBotNotice(channelId, "Missing Manage Channels permission for `.slowmode`.");
+        return;
+      }
+      const clamped = Math.max(0, Math.min(MAX_SLOWMODE_SECONDS, seconds));
+      if (chActions && typeof chActions.updateSlowmode === "function") {
+        const r = chActions.updateSlowmode(String(channelId), clamped);
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+      } else if (chActions && typeof chActions.editChannel === "function") {
+        const r = chActions.editChannel(String(channelId), { rateLimitPerUser: clamped });
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+      } else if (chActions && typeof chActions.setChannelRateLimitPerUser === "function") {
+        const r = chActions.setChannelRateLimitPerUser(String(channelId), clamped);
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+      } else {
+        sendBotNotice(channelId, "Channel slowmode action not available on this build.");
+        return;
+      }
+      sendBotNotice(channelId, `Set channel slowmode to **${clamped}s**.`);
+    } catch (e) {
+      sendBotNotice(channelId, "Failed to set slowmode (check Manage Channels permission).");
+    }
+  };
+
+  const runLockChannel = async (channelId, lock) => {
+    try {
+      const channelStore = getChannelStore();
+      const chActions = getChannelActions();
+      const currentChannel = channelStore && channelStore.getChannel ? channelStore.getChannel(channelId) : null;
+      const guildId = currentChannel && currentChannel.guild_id ? String(currentChannel.guild_id) : null;
+      if (!guildId) {
+        sendBotNotice(channelId, "Lock/unlock only works inside a server channel.");
+        return;
+      }
+      if (!hasChannelPermission("MANAGE_ROLES", currentChannel)) {
+        sendBotNotice(channelId, "Missing Manage Roles permission for `.lock`/`.unlock`.");
+        return;
+      }
+      const permsObj = safeFindByProps("SEND_MESSAGES");
+      const sendPerm = permsObj && permsObj.SEND_MESSAGES ? permsObj.SEND_MESSAGES : BigInt(2048);
+      const overwritePayload = lock
+        ? { id: guildId, type: 0, allow: 0, deny: String(sendPerm) }
+        : { id: guildId, type: 0, allow: String(sendPerm), deny: 0 };
+
+      if (chActions && typeof chActions.overwritePermissions === "function") {
+        const r = chActions.overwritePermissions(String(channelId), overwritePayload);
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+      } else {
+        sendBotNotice(channelId, "Permission overwrite action not available on this build.");
+        return;
+      }
+      sendBotNotice(channelId, lock ? "Channel locked for @everyone." : "Channel unlocked for @everyone.");
+    } catch (e) {
+      sendBotNotice(channelId, "Failed to update channel lock (check permissions).");
+    }
+  };
+
+  const runRoleColor = async (channelId, roleId, hexColor) => {
+    try {
+      const channelStore = getChannelStore();
+      const roleActions = getRoleActions();
+      const currentChannel = channelStore && channelStore.getChannel ? channelStore.getChannel(channelId) : null;
+      const guildId = currentChannel && currentChannel.guild_id ? String(currentChannel.guild_id) : null;
+      if (!guildId) {
+        sendBotNotice(channelId, "`.rolecolor` only works inside a server.");
+        return;
+      }
+      if (!hasChannelPermission("MANAGE_ROLES", currentChannel)) {
+        sendBotNotice(channelId, "Missing Manage Roles permission for `.rolecolor`.");
+        return;
+      }
+      const cleanHex = hexColor.replace(/^#/, "");
+      if (!/^[0-9a-fA-F]{6}$/.test(cleanHex)) {
+        sendBotNotice(channelId, "Usage: `.rolecolor <roleId> <#RRGGBB>`");
+        return;
+      }
+      const colorInt = parseInt(cleanHex, 16);
+      if (roleActions && typeof roleActions.updateRole === "function") {
+        const r = roleActions.updateRole(guildId, String(roleId), { color: colorInt });
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+      } else if (roleActions && typeof roleActions.patchRole === "function") {
+        const r = roleActions.patchRole(guildId, String(roleId), { color: colorInt });
+        if (r && typeof r.catch === "function") await r.catch(() => {});
+      } else {
+        sendBotNotice(channelId, "Role action module not available on this build.");
+        return;
+      }
+      sendBotNotice(channelId, `Updated role ${roleId} color to **#${cleanHex.toUpperCase()}**.`);
+    } catch (e) {
+      sendBotNotice(channelId, "Failed to update role color (check Manage Roles permission).");
+    }
+  };
+
+  const runUserInfo = (channelId, targetUserId) => {
+    try {
+      const userStore = getUserStore();
+      const u = userStore && typeof userStore.getUser === "function" ? userStore.getUser(targetUserId) : null;
+      const username = (u && (u.username || u.globalName)) || "Unknown";
+      const created = snowflakeToDate(targetUserId);
+      sendBotNotice(
+        channelId,
+        `**User Info:**\n• User: **${username}** (\`${targetUserId}\`)\n• Created: **${created}**\n• Bot: **${Boolean(u && u.bot)}**`
+      );
+    } catch (e) {
+      sendBotNotice(channelId, "Could not load user info.");
+    }
+  };
+
+  const runAvatarLookup = (channelId, targetUserId) => {
+    try {
+      const userStore = getUserStore();
+      const u = userStore && typeof userStore.getUser === "function" ? userStore.getUser(targetUserId) : null;
+      if (u && typeof u.getAvatarURL === "function") {
+        const url = u.getAvatarURL(undefined, 1024, true);
+        if (url) {
+          sendBotNotice(channelId, `Avatar for \`${targetUserId}\`: ${url}`);
+          return;
+        }
+      }
+      if (u && u.avatar) {
+        sendBotNotice(channelId, `https://cdn.discordapp.com/avatars/${targetUserId}/${u.avatar}.png?size=1024`);
+        return;
+      }
+      sendBotNotice(channelId, `No avatar URL found for \`${targetUserId}\`.`);
+    } catch (e) {
+      sendBotNotice(channelId, "Could not fetch avatar.");
+    }
+  };
+
+  const runServerInfo = (channelId) => {
+    try {
+      const channelStore = getChannelStore();
+      const guildStore = getGuildStore();
+      const guildChannelsStore = getGuildChannelsStore();
+      const currentChannel = channelStore && channelStore.getChannel ? channelStore.getChannel(channelId) : null;
+      const guildId = currentChannel && currentChannel.guild_id ? String(currentChannel.guild_id) : null;
+      if (!guildId) {
+        sendBotNotice(channelId, "Not in a server channel.");
+        return;
+      }
+      const g = guildStore && typeof guildStore.getGuild === "function" ? guildStore.getGuild(guildId) : null;
+      const chMap = guildChannelsStore && typeof guildChannelsStore.getChannels === "function" ? guildChannelsStore.getChannels(guildId) : null;
+      const selectableCount = chMap && Array.isArray(chMap.SELECTABLE) ? chMap.SELECTABLE.length : 0;
+      const vocalCount = chMap && Array.isArray(chMap.VOCAL) ? chMap.VOCAL.length : 0;
+      sendBotNotice(
+        channelId,
+        `**Server Info:**\n• Name: **${(g && g.name) || "Unknown"}** (\`${guildId}\`)\n• Owner ID: \`${(g && g.ownerId) || "Unknown"}\`\n• Created: **${snowflakeToDate(guildId)}**\n• Channels: **${selectableCount} text / ${vocalCount} voice**`
+      );
+    } catch (e) {
+      sendBotNotice(channelId, "Could not load server info.");
+    }
+  };
+
+  const runReadAll = (channelId) => {
+    try {
+      const readMod = getReadStateActions();
+      if (readMod && typeof readMod.bulkAck === "function") {
+        readMod.bulkAck([]);
+        sendBotNotice(channelId, "Marked channels/guilds as read.");
+      } else if (readMod && typeof readMod.ackChannel === "function") {
+        readMod.ackChannel(String(channelId));
+        sendBotNotice(channelId, "Marked current channel as read.");
+      } else {
+        sendBotNotice(channelId, "Read-state action not available on this build.");
+      }
+    } catch (e) {
+      sendBotNotice(channelId, "Could not mark as read.");
+    }
+  };
+
   const sendSbHelp = (channelId) => {
     const lines = [
-      "**SB Utility Suite — All Commands:**",
-      "",
-      "**Mimic & Echo Pranks:**",
-      "• `.mimic @user1 @user2` — Mimic one or more users word-for-word",
-      "• `.mockmimic @user` — Echo a user in aLtErNaTiNg mOcKiNg cApS (`.mockmimicstop` to stop)",
-      "• `.reverse @user` — Echo a user's messages backwards (`.reversestop` to stop)",
-      "• `.parrot @user <reply>` — Auto-reply to a user's messages (`.parrotstop` to stop)",
-      "• `.unmimic @user` / `.mimic list` / `.mimic clear` — Manage or stop mimics",
-      "",
-      "**Auto-React & Spell React:**",
-      "• `.setemoji <e1> <e2> ...` — Auto-react to your own messages in order (`.emojistop` to stop)",
-      "• `.reactall <emoji>` — Auto-react to everyone else's messages (`.reactallstop` to stop)",
-      "• `.spellreact @user <word>` — Spell a word with letter emojis on their messages (`.spellreactstop` to stop)",
-      "",
-      "**Text Styles & Chat Pranks:**",
-      "• `.style <bold|italic|bolditalic|strike|spoiler|code|mock|small|vapor|uwu>` — Send outgoing text in style (`.stylestop` to reset)",
-      "• `.autocorrect <word> <replacement>` — Swap a word in your messages before sending (`.autocorrectstop` to stop)",
-      "• `.faketype` / `.faketypestop` — Toggle endless typing indicator",
-      "• `.ghostmsg` — Send an invisible blank message",
-      "• `.fakesystem <text>` — Send a formatted system-style alert block",
-      `• \`.bomb <1-${MAX_BOMB_SECONDS}> <message>\` — Send a self-destruct countdown message`,
-      "",
-      "**Purge, Spam, Server & Reset:**",
-      `• \`.purge <1-${MAX_PURGE_LIMIT}>\` / \`.purgestop\` — Delete up to ${MAX_PURGE_LIMIT} of your messages`,
-      `• \`.spam <1-${MAX_SPAM_LIMIT}> <message>\` / \`.spamstop\` — Repeat a message rapidly`,
-      "• `.vcshuffle` — Bounce everyone in your VC to another VC and back",
-      "• `.nick @user <name>` — Change a member's server nickname",
-      "• `.autodelete <on|off>` — Toggle auto-deleting your command messages",
-      "• `.stopall` — Stop and reset every active feature at once",
-      "• `.sbhelp` — Show this command list"
+      "**SB Utility Suite — Commands:**",
+      "• `.mimic` / `.mockmimic` / `.reverse` / `.parrot` / `.unmimic` — Mimics & auto-reply",
+      "• `.setemoji` / `.reactall` / `.spellreact` / `.reactword` — Auto-reacts",
+      `• \`.style <${VALID_STYLES.join("|")}>\`` + " / `.stylestop` / `.autocorrect` — Text formatting",
+      "• `.snipe` / `.editsnipe` / `.ghostping` / `.afk` / `.trigger` — Snipes, AFK & triggers",
+      "• `.userinfo` / `.av` / `.serverinfo` / `.pin` / `.unpin` / `.readall` — Info & utilities",
+      `• \`.purge <1-${MAX_PURGE_LIMIT}>\` / \`.spam <1-${MAX_SPAM_LIMIT}>\` / \`.bomb\` / \`.faketype\` / \`.ghostmsg\` / \`.fakesystem\``,
+      "• `.vcshuffle` / `.vckick` / `.vcmute` / `.vcdeafen` / `.nick` / `.slowmode` / `.lock` / `.unlock` / `.rolecolor`",
+      "• `.autodelete <on|off>` / `.stopall` / `.sbhelp`"
     ];
     sendBotNotice(channelId, lines.join("\n"));
   };
@@ -1017,6 +1446,216 @@
     if (cmd === ".stopall") {
       deleteCommandIfEnabled(channelId, messageId);
       runStopAll(channelId);
+      return true;
+    }
+
+    if (cmd === ".snipe") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const lastDel = snipedDeletes.get(String(channelId));
+      if (!lastDel) {
+        sendBotNotice(channelId, "No deleted message cached in this channel.");
+      } else {
+        sendBotNotice(channelId, `**Sniped Delete** from **${lastDel.author}** (\`${lastDel.authorId}\`):\n${lastDel.content || "*[empty/attachment]*"}`);
+      }
+      return true;
+    }
+
+    if (cmd === ".editsnipe") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const lastEdit = snipedEdits.get(String(channelId));
+      if (!lastEdit) {
+        sendBotNotice(channelId, "No edited message cached in this channel.");
+      } else {
+        sendBotNotice(channelId, `**Sniped Edit** by **${lastEdit.author}**:\nBefore: ${lastEdit.before || "*[empty]*"}\nAfter: ${lastEdit.after || "*[empty]*"}`);
+      }
+      return true;
+    }
+
+    if (cmd === ".ghostping") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length === 0) {
+        sendBotNotice(channelId, "Usage: `.ghostping @user`");
+      } else {
+        sendRawMessage(channelId, `<@${ids[0]}>`).then((sent) => {
+          const sentId = (sent && sent.body && sent.body.id) || (sent && sent.id);
+          if (sentId) deleteMessageSafe(channelId, String(sentId), 150);
+        });
+      }
+      return true;
+    }
+
+    if (cmd === ".afkoff") {
+      deleteCommandIfEnabled(channelId, messageId);
+      afkConfig = null;
+      afkNotifiedUsers.clear();
+      sendBotNotice(channelId, "AFK mode disabled.");
+      return true;
+    }
+
+    if (cmd === ".afk") {
+      deleteCommandIfEnabled(channelId, messageId);
+      afkConfig = { reason: argText || "AFK" };
+      afkNotifiedUsers.clear();
+      sendBotNotice(channelId, `AFK enabled: **${afkConfig.reason}**`);
+      return true;
+    }
+
+    if (cmd === ".triggerstop") {
+      deleteCommandIfEnabled(channelId, messageId);
+      triggerConfig = null;
+      sendBotNotice(channelId, "Trigger reply stopped.");
+      return true;
+    }
+
+    if (cmd === ".trigger") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const parts = argText.split("|");
+      const word = (parts[0] || "").trim().toLowerCase();
+      const reply = parts.slice(1).join("|").trim();
+      if (!word || !reply) {
+        sendBotNotice(channelId, "Usage: `.trigger <word> | <reply>` — Stop with `.triggerstop`.");
+      } else {
+        triggerConfig = { word, reply };
+        sendBotNotice(channelId, `Trigger set for **${word}**.`);
+      }
+      return true;
+    }
+
+    if (cmd === ".reactwordstop") {
+      deleteCommandIfEnabled(channelId, messageId);
+      reactWordConfig = null;
+      sendBotNotice(channelId, "Word auto-react stopped.");
+      return true;
+    }
+
+    if (cmd === ".reactword") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const m = argText.match(/^(\S+)\s+([\s\S]+)$/);
+      const parsed = m ? parseEmojiList(m[2]) : [];
+      if (!m || parsed.length === 0) {
+        sendBotNotice(channelId, "Usage: `.reactword <word> <emoji>` — Stop with `.reactwordstop`.");
+      } else {
+        reactWordConfig = { word: m[1].toLowerCase(), emoji: parsed[0] };
+        sendBotNotice(channelId, `Reacting with ${parsed[0].label} on word **${m[1]}**.`);
+      }
+      return true;
+    }
+
+    if (cmd === ".userinfo") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const ids = extractAllTargetIds(msg, trimmed);
+      const targetId = ids[0] || effectiveMyId;
+      if (!targetId) {
+        sendBotNotice(channelId, "Could not resolve user ID.");
+      } else {
+        runUserInfo(channelId, targetId);
+      }
+      return true;
+    }
+
+    if (cmd === ".av") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const ids = extractAllTargetIds(msg, trimmed);
+      const targetId = ids[0] || effectiveMyId;
+      if (!targetId) {
+        sendBotNotice(channelId, "Could not resolve user ID.");
+      } else {
+        runAvatarLookup(channelId, targetId);
+      }
+      return true;
+    }
+
+    if (cmd === ".serverinfo") {
+      deleteCommandIfEnabled(channelId, messageId);
+      runServerInfo(channelId);
+      return true;
+    }
+
+    if (cmd === ".pin") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const cleanId = argText.replace(/\D/g, "") || null;
+      runPinAction(channelId, cleanId, true);
+      return true;
+    }
+
+    if (cmd === ".unpin") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const cleanId = argText.replace(/\D/g, "") || null;
+      runPinAction(channelId, cleanId, false);
+      return true;
+    }
+
+    if (cmd === ".readall") {
+      deleteCommandIfEnabled(channelId, messageId);
+      runReadAll(channelId);
+      return true;
+    }
+
+    if (cmd === ".vckick") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length === 0) {
+        sendBotNotice(channelId, "Usage: `.vckick @user`");
+      } else {
+        runVcKick(channelId, ids[0]);
+      }
+      return true;
+    }
+
+    if (cmd === ".vcmute") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length === 0) {
+        sendBotNotice(channelId, "Usage: `.vcmute @user`");
+      } else {
+        runVcMuteOrDeafen(channelId, ids[0], "mute");
+      }
+      return true;
+    }
+
+    if (cmd === ".vcdeafen") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const ids = extractAllTargetIds(msg, trimmed);
+      if (ids.length === 0) {
+        sendBotNotice(channelId, "Usage: `.vcdeafen @user`");
+      } else {
+        runVcMuteOrDeafen(channelId, ids[0], "deafen");
+      }
+      return true;
+    }
+
+    if (cmd === ".slowmode") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const secs = parseInt(argText, 10);
+      if (!argText || Number.isNaN(secs)) {
+        sendBotNotice(channelId, `Usage: \`.slowmode <0-${MAX_SLOWMODE_SECONDS}>\``);
+      } else {
+        runSlowmode(channelId, secs);
+      }
+      return true;
+    }
+
+    if (cmd === ".lock") {
+      deleteCommandIfEnabled(channelId, messageId);
+      runLockChannel(channelId, true);
+      return true;
+    }
+
+    if (cmd === ".unlock") {
+      deleteCommandIfEnabled(channelId, messageId);
+      runLockChannel(channelId, false);
+      return true;
+    }
+
+    if (cmd === ".rolecolor") {
+      deleteCommandIfEnabled(channelId, messageId);
+      const parts = argText.trim().split(/\s+/);
+      if (parts.length < 2) {
+        sendBotNotice(channelId, "Usage: `.rolecolor <roleId> <#RRGGBB>`");
+      } else {
+        runRoleColor(channelId, parts[0], parts[1]);
+      }
       return true;
     }
 
@@ -1402,6 +2041,10 @@
       }
 
       if (isOwnMsg) {
+        if (afkConfig && !trimmed.startsWith(".")) {
+          afkConfig = null;
+          afkNotifiedUsers.clear();
+        }
         if (selfEmojis.length > 0 && messageId) {
           if (!addBoundedId(seenMessageIds, messageId)) {
             reactOrderedToMessage(channelId, messageId, selfEmojis, reactedSelfIds);
@@ -1412,6 +2055,25 @@
 
       if (authorId && authorId !== effectiveMyId) {
         if (messageId && addBoundedId(seenMessageIds, messageId)) return;
+
+        if (afkConfig && effectiveMyId && !afkNotifiedUsers.has(authorId)) {
+          const pingedMe =
+            content.includes(`<@${effectiveMyId}>`) ||
+            content.includes(`<@!${effectiveMyId}>`) ||
+            (Array.isArray(msg.mentions) && msg.mentions.some((m) => m && String(m.id) === effectiveMyId));
+          if (pingedMe) {
+            afkNotifiedUsers.add(authorId);
+            setTimeout(() => sendRawMessage(channelId, `AFK: ${afkConfig.reason}`), 180);
+          }
+        }
+
+        if (triggerConfig && content.toLowerCase().includes(triggerConfig.word)) {
+          setTimeout(() => sendRawMessage(channelId, triggerConfig.reply), 200);
+        }
+
+        if (reactWordConfig && content.toLowerCase().includes(reactWordConfig.word) && messageId) {
+          reactOrderedToMessage(channelId, messageId, [reactWordConfig.emoji], reactedOtherIds);
+        }
 
         if (content.length > 0) {
           if (mimicTargetIds.has(authorId)) {
@@ -1448,6 +2110,55 @@
     } catch (e) {}
   };
 
+  const onMessageDelete = (event) => {
+    try {
+      if (!event) return;
+      const chId = String(event.channelId || event.channel_id || "");
+      const msgId = event.id ? String(event.id) : null;
+      if (!chId) return;
+
+      const cached = event.message || null;
+      const authorObj = (cached && cached.author) || {};
+      setBoundedMap(snipedDeletes, chId, {
+        messageId: msgId,
+        author: authorObj.username || authorObj.global_name || "Unknown",
+        authorId: authorObj.id ? String(authorObj.id) : "Unknown",
+        content: cached && typeof cached.content === "string" ? cached.content : "[message deleted]"
+      });
+    } catch (e) {}
+  };
+
+  const onMessageUpdate = (event) => {
+    try {
+      if (!event) return;
+      const msg = event.message || event;
+      const chId = String(event.channelId || msg.channel_id || msg.channelId || "");
+      const msgId = msg.id ? String(msg.id) : null;
+      if (!chId || !msgId) return;
+
+      const prev = snipedEdits.get(chId);
+      const authorObj = msg.author || {};
+      const nextContent = typeof msg.content === "string" ? msg.content : "";
+      const prevContent = prev && prev.messageId === msgId ? prev.after : (event.oldContent || "");
+
+      if (prevContent && prevContent !== nextContent) {
+        setBoundedMap(snipedEdits, chId, {
+          messageId: msgId,
+          author: authorObj.username || authorObj.global_name || (prev && prev.author) || "Unknown",
+          before: prevContent,
+          after: nextContent
+        });
+      } else {
+        setBoundedMap(snipedEdits, chId, {
+          messageId: msgId,
+          author: authorObj.username || authorObj.global_name || "Unknown",
+          before: prevContent,
+          after: nextContent
+        });
+      }
+    } catch (e) {}
+  };
+
   const cleanupListeners = () => {
     if (typeof sendPatchUnpatch === "function") {
       try {
@@ -1471,10 +2182,14 @@
     const dispatcher = getDispatcher();
     if (dispatcher && typeof dispatcher.subscribe === "function") {
       dispatcher.subscribe("MESSAGE_CREATE", onMessageCreate);
+      dispatcher.subscribe("MESSAGE_DELETE", onMessageDelete);
+      dispatcher.subscribe("MESSAGE_UPDATE", onMessageUpdate);
       detachFns.push(() => {
         try {
           if (typeof dispatcher.unsubscribe === "function") {
             dispatcher.unsubscribe("MESSAGE_CREATE", onMessageCreate);
+            dispatcher.unsubscribe("MESSAGE_DELETE", onMessageDelete);
+            dispatcher.unsubscribe("MESSAGE_UPDATE", onMessageUpdate);
           }
         } catch (e) {}
       });
@@ -1483,10 +2198,14 @@
     const ub = getUnbound();
     if (ub && ub.api && ub.api.flux && typeof ub.api.flux.on === "function") {
       ub.api.flux.on("MESSAGE_CREATE", onMessageCreate);
+      ub.api.flux.on("MESSAGE_DELETE", onMessageDelete);
+      ub.api.flux.on("MESSAGE_UPDATE", onMessageUpdate);
       detachFns.push(() => {
         try {
           if (typeof ub.api.flux.off === "function") {
             ub.api.flux.off("MESSAGE_CREATE", onMessageCreate);
+            ub.api.flux.off("MESSAGE_DELETE", onMessageDelete);
+            ub.api.flux.off("MESSAGE_UPDATE", onMessageUpdate);
           }
         } catch (e) {}
       });
@@ -1508,6 +2227,8 @@
       reactedSelfIds.clear();
       reactedOtherIds.clear();
       spellReactedIds.clear();
+      snipedDeletes.clear();
+      snipedEdits.clear();
       cleanupListeners();
     } catch (e) {}
   };
